@@ -1,0 +1,496 @@
+--- original/Makefile
++++ CFS/Makefile
+@@ -79,6 +79,13 @@
+ CFLAGS += -fno-builtin-memcpy -Wno-main
+ CFLAGS += -fno-builtin-printf -fno-builtin-fprintf -fno-builtin-vprintf
+ CFLAGS += -I.
++
++# Scheduler selection: RR (default) or CFS. The value is passed to the
++# compiler as a macro (-DRR / -DCFS). Example:
++#   make clean
++#   make qemu SCHEDULER=CFS CPUS=1
++SCHEDULER ?= RR
++CFLAGS += -D$(SCHEDULER)
+ CFLAGS += $(shell $(CC) -fno-stack-protector -E -x c /dev/null >/dev/null 2>&1 && echo -fno-stack-protector)
+ 
+ # Disable PIE when possible (for Ubuntu 16.10 toolchain)
+@@ -151,8 +158,10 @@
+ 	$U/_forphan\
+ 	$U/_dorphan\
+ 	$U/_sync\
++	$U/_cfstest\
++	$U/_nicetest\
+ 
+-fs.img: mkfs/mkfs README $(UPROGS)
++fs.img:	mkfs/mkfs README $(UPROGS)
+ 	mkfs/mkfs fs.img README $(UPROGS)
+ 
+ -include kernel/*.d user/*.d
+--- original/kernel/defs.h
++++ CFS/kernel/defs.h
+@@ -103,6 +103,8 @@
+ int             either_copyout(int user_dst, uint64 dst, void *src, uint64 len);
+ int             either_copyin(void *dst, int user_src, uint64 src, uint64 len);
+ void            procdump(void);
++int             ksetnice(int, int);
++int             cfs_tick(void);
+ 
+ // swtch.S
+ void            swtch(struct context*, struct context*);
+--- original/kernel/param.h
++++ CFS/kernel/param.h
+@@ -12,3 +12,12 @@
+ #define FSSIZE      2000              // size of file system in blocks
+ #define MAXPATH     128               // maximum file path name
+ #define USERSTACK   1                 // user stack pages
++
++// CFS scheduler parameters (used when built with SCHEDULER=CFS)
++#define NICE_MIN        -20           // smallest (most important) nice value
++#define NICE_MAX        19            // largest (least important) nice value
++#define NICE_0_WEIGHT   1024          // weight of nice 0
++#define VRUNTIME_SCALE  1000          // vruntime is multiplied by this before
++                                      // dividing by the weight (no floats)
++#define CFS_PERIOD      12            // L: scheduling period, in ticks
++#define CFS_MIN_GRAN    2             // min_gran: smallest time slice, in ticks
+--- original/kernel/proc.c
++++ CFS/kernel/proc.c
+@@ -89,6 +89,45 @@
+   return p;
+ }
+ 
++// Weight of each nice value, indexed by (nice - NICE_MIN).
++// Each step of nice changes the weight by about 25% (the Linux CFS table).
++static const int nice_to_weight[NICE_MAX - NICE_MIN + 1] = {
++  // clang-format off
++  /* -20 */ 88761, 71755, 56483, 46273, 36291,
++  /* -15 */ 29154, 23254, 18705, 14949, 11916,
++  /* -10 */  9548,  7620,  6100,  4904,  3906,
++  /*  -5 */  3121,  2501,  1991,  1586,  1277,
++  /*   0 */  1024,   820,   655,   526,   423,
++  /*   5 */   335,   272,   215,   172,   137,
++  /*  10 */   110,    87,    70,    56,    45,
++  /*  15 */    36,    29,    23,    18,    15,
++  // clang-format on
++};
++
++#ifdef CFS
++// vruntime_min: the smallest vruntime among RUNNABLE or RUNNING processes
++// (0 if there are none). Locks one process at a time, so the caller must
++// not hold any p->lock.
++static uint64
++cfs_min_vruntime(void)
++{
++  struct proc *p;
++  uint64 min = 0;
++  int found = 0;
++
++  for (p = proc; p < &proc[NPROC]; p++) {
++    acquire(&p->lock);
++    if ((p->state == RUNNABLE || p->state == RUNNING) &&
++        (!found || p->vruntime < min)) {
++      min = p->vruntime;
++      found = 1;
++    }
++    release(&p->lock);
++  }
++  return min;
++}
++#endif
++
+ int
+ allocpid()
+ {
+@@ -125,6 +164,12 @@
+   p->pid = allocpid();
+   p->state = USED;
+ 
++  // CFS: default nice is 0.
++  p->nice = 0;
++  p->weight = nice_to_weight[0 - NICE_MIN];
++  p->vruntime = 0;
++  p->slice = 0;
++
+   // Allocate a trapframe page.
+   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
+     freeproc(p);
+@@ -297,7 +342,17 @@
+   np->parent = p;
+   release(&wait_lock);
+ 
++#ifdef CFS
++  // a new process starts at vruntime_min so that it neither monopolizes
++  // the CPU nor starves. np is not RUNNABLE yet, so it is not counted.
++  uint64 vmin = cfs_min_vruntime();
++#endif
++
+   acquire(&np->lock);
++#ifdef CFS
++  if (np->vruntime < vmin)
++    np->vruntime = vmin;
++#endif
+   np->state = RUNNABLE;
+   release(&np->lock);
+ 
+@@ -441,6 +496,60 @@
+     intr_on();
+     intr_off();
+ 
++#ifdef CFS
++    // Run the RUNNABLE process with the smallest vruntime (on a tie, the
++    // one with the smaller pid). The table is scanned holding one lock at
++    // a time, then the chosen process is locked and re-checked, because
++    // another CPU may have taken it in the meantime.
++    struct proc *best = 0;
++    uint64 best_vruntime = 0;
++    int best_pid = 0;
++    uint64 total_weight = 0; // sum of the weights of the ready processes
++
++    for (p = proc; p < &proc[NPROC]; p++) {
++      acquire(&p->lock);
++      if (p->state == RUNNABLE || p->state == RUNNING)
++        total_weight += p->weight;
++      if (p->state == RUNNABLE &&
++          (best == 0 || p->vruntime < best_vruntime ||
++           (p->vruntime == best_vruntime && p->pid < best_pid))) {
++        best = p;
++        best_vruntime = p->vruntime;
++        best_pid = p->pid;
++      }
++      release(&p->lock);
++    }
++
++    if (best == 0) {
++      // nothing to run; stop running on this core until an interrupt.
++      asm volatile("wfi");
++      continue;
++    }
++
++    acquire(&best->lock);
++    if (best->state == RUNNABLE) {
++      // time slice: max(min_gran, L * w_i / sum(w_j))
++      uint64 slice = (uint64)CFS_PERIOD * best->weight / total_weight;
++      if (slice < CFS_MIN_GRAN)
++        slice = CFS_MIN_GRAN;
++      best->slice = slice;
++
++      // Switch to chosen process.  It is the process's job
++      // to release its lock and then reacquire it
++      // before jumping back to us.
++      best->state = RUNNING;
++      c->proc = best;
++      swtch(&c->context, &best->context);
++
++      // Don't re-enable interrupts on release.
++      mycpu()->intena = 0;
++
++      // Process is done running for now.
++      // It should have changed its p->state before coming back.
++      c->proc = 0;
++    }
++    release(&best->lock);
++#else
+     int found = 0;
+     for (p = proc; p < &proc[NPROC]; p++) {
+       acquire(&p->lock);
+@@ -466,6 +575,7 @@
+       // nothing to run; stop running on this core until an interrupt.
+       asm volatile("wfi");
+     }
++#endif
+   }
+ }
+ 
+@@ -577,6 +687,11 @@
+ {
+   struct proc *p;
+ 
++#ifdef CFS
++  // vruntime_min, computed before taking any p->lock below.
++  uint64 vmin = cfs_min_vruntime();
++#endif
++
+   for (p = proc; p < &proc[NPROC]; p++) {
+     acquire(&p->lock);
+     if (p->chan == chan) {
+@@ -588,6 +703,12 @@
+       // go to sleep, also set it back to RUNNING.
+       if (p->state == SLEEPING) {
+         p->state = RUNNABLE;
++#ifdef CFS
++        // a process that wakes up must not keep a very small vruntime
++        // from before its sleep.
++        if (p->vruntime < vmin)
++          p->vruntime = vmin;
++#endif
+       }
+     }
+     release(&p->lock);
+@@ -670,6 +791,54 @@
+   }
+ }
+ 
++#ifdef CFS
++// Called from clockintr() on every timer interrupt of this CPU.
++// Charges one tick to the process running here: its vruntime grows by
++// dt * 1024 / weight (dt = 1 tick, scaled by VRUNTIME_SCALE to avoid
++// rounding to zero). Returns 1 if its time slice is used up.
++int
++cfs_tick(void)
++{
++  struct proc *p = myproc();
++  int expired = 0;
++
++  if (p == 0)
++    return 0;
++
++  acquire(&p->lock);
++  if (p->state == RUNNING) {
++    p->vruntime += (uint64)NICE_0_WEIGHT * VRUNTIME_SCALE / p->weight;
++    if (--p->slice <= 0)
++      expired = 1;
++  }
++  release(&p->lock);
++  return expired;
++}
++#endif
++
++// Set the nice value (and the weight that goes with it) of process pid.
++// Returns 0 on success, -1 if there is no such process or nice is invalid.
++int
++ksetnice(int pid, int nice)
++{
++  struct proc *p;
++
++  if (nice < NICE_MIN || nice > NICE_MAX)
++    return -1;
++
++  for (p = proc; p < &proc[NPROC]; p++) {
++    acquire(&p->lock);
++    if (p->state != UNUSED && p->pid == pid) {
++      p->nice = nice;
++      p->weight = nice_to_weight[nice - NICE_MIN];
++      release(&p->lock);
++      return 0;
++    }
++    release(&p->lock);
++  }
++  return -1;
++}
++
+ // Print a process listing to console.  For debugging.
+ // Runs when user types ^P on console.
+ // No lock to avoid wedging a stuck machine further.
+@@ -698,6 +867,9 @@
+     else
+       state = "???";
+     printk("%d %s %s", p->pid, state, p->name);
++#ifdef CFS
++    printk(" nice=%d vruntime=%lu", p->nice, p->vruntime);
++#endif
+     printk("\n");
+   }
+ }
+--- original/kernel/proc.h
++++ CFS/kernel/proc.h
+@@ -89,6 +89,12 @@
+   int xstate;           // Exit status to be returned to parent's wait
+   int pid;              // Process ID
+ 
++  // CFS scheduler state (always present; only used when SCHEDULER=CFS)
++  int nice;             // nice value, NICE_MIN..NICE_MAX (default 0)
++  int weight;           // weight derived from nice
++  uint64 vruntime;      // virtual runtime (scaled by VRUNTIME_SCALE)
++  int slice;            // ticks left in the current time slice
++
+   // wait_lock must be held when using this:
+   struct proc *parent; // Parent process
+ 
+--- original/kernel/syscall.c
++++ CFS/kernel/syscall.c
+@@ -103,6 +103,7 @@
+ extern uint64 sys_mkdir(void);
+ extern uint64 sys_close(void);
+ extern uint64 sys_sync(void);
++extern uint64 sys_setnice(void);
+ 
+ // An array mapping syscall numbers from syscall.h
+ // to the function that handles the system call.
+@@ -130,6 +131,7 @@
+   [SYS_mkdir]   = sys_mkdir,
+   [SYS_close]   = sys_close,
+   [SYS_sync]    = sys_sync,
++  [SYS_setnice] = sys_setnice,
+   // clang-format on
+ };
+ 
+--- original/kernel/syscall.h
++++ CFS/kernel/syscall.h
+@@ -21,3 +21,4 @@
+ #define SYS_mkdir  20
+ #define SYS_close  21
+ #define SYS_sync   22
++#define SYS_setnice 23
+--- original/kernel/sysproc.c
++++ CFS/kernel/sysproc.c
+@@ -110,3 +110,16 @@
+   release(&tickslock);
+   return xticks;
+ }
++
++// int setnice(int pid, int nice)
++// Set the nice value of process pid. Returns 0 on success,
++// -1 if the pid does not exist or nice is out of range.
++uint64
++sys_setnice(void)
++{
++  int pid, nice;
++
++  argint(0, &pid);
++  argint(1, &nice);
++  return ksetnice(pid, nice);
++}
+--- original/kernel/trap.c
++++ CFS/kernel/trap.c
+@@ -163,7 +163,9 @@
+   w_sstatus(sstatus);
+ }
+ 
+-void
++// Handle a timer interrupt.
++// Returns 1 if the interrupted process should give up the CPU.
++int
+ clockintr()
+ {
+   if (cpuid() == 0) {
+@@ -177,12 +179,21 @@
+   // the interrupt request. 1000000 is about a tenth
+   // of a second.
+   w_stimecmp(r_time() + 1000000);
++
++#ifdef CFS
++  // charge this tick to the running process; it yields only
++  // when its time slice is used up.
++  return cfs_tick();
++#else
++  return 1;
++#endif
+ }
+ 
+ // check if it's an external interrupt or software interrupt,
+ // and handle it.
+-// returns 2 if timer interrupt,
+-// 1 if other device,
++// returns 2 if timer interrupt after which the running process
++// should yield (always, except under CFS before its slice is used up),
++// 1 if other device (or a timer interrupt that does not cause a yield),
+ // 0 if not recognized.
+ int
+ devintr()
+@@ -212,8 +223,7 @@
+     return 1;
+   } else if (scause == 0x8000000000000005L) {
+     // timer interrupt.
+-    clockintr();
+-    return 2;
++    return clockintr() ? 2 : 1;
+   } else {
+     return 0;
+   }
+--- original/user/user.h
++++ CFS/user/user.h
+@@ -25,6 +25,7 @@
+ int pause(int);
+ int uptime(void);
+ int sync(void);
++int setnice(int, int);
+ 
+ // ulib.c
+ int stat(const char *, struct stat *);
+--- original/user/usys.pl
++++ CFS/user/usys.pl
+@@ -43,3 +43,4 @@
+ entry("pause");
+ entry("uptime");
+ entry("sync");
++entry("setnice");
+--- /dev/null
++++ CFS/user/cfstest.c
+@@ -0,0 +1,52 @@
++// cfstest: checks that CFS shares the CPU in proportion to the weights.
++//
++// Several CPU-bound children with different nice values count in a loop for
++// the same time (DURATION ticks). The counters should be roughly in the ratio
++// of the weights (nice 0 : nice 5 : nice 10 = 1024 : 335 : 110, i.e. about
++// 3.06 : 1 between neighbours).
++//
++// Run it with one CPU, once per scheduler:
++//   make clean; make qemu SCHEDULER=CFS CPUS=1
++//   make clean; make qemu SCHEDULER=RR  CPUS=1
++
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "user/user.h"
++
++#define DURATION 200 // ticks every child spends counting
++
++static int nices[] = {0, 5, 10};
++
++int
++main(void)
++{
++  int n = sizeof(nices) / sizeof(nices[0]);
++
++  for (int i = 0; i < n; i++) {
++    int pid = fork();
++    if (pid < 0) {
++      printf("cfstest: fork failed\n");
++      exit(1);
++    }
++    if (pid == 0) {
++      if (setnice(getpid(), nices[i]) < 0) {
++        printf("cfstest: setnice(%d) failed\n", nices[i]);
++        exit(1);
++      }
++      uint64 counter = 0;
++      int end = uptime() + DURATION;
++      for (;;) {
++        counter++;
++        // look at the clock only once in a while to keep the loop tight
++        if ((counter & 1023) == 0 && uptime() >= end)
++          break;
++      }
++      printf("nice=%d counter=%lu\n", nices[i], counter);
++      exit(0);
++    }
++  }
++
++  for (int i = 0; i < n; i++)
++    wait(0);
++  exit(0);
++}
+--- /dev/null
++++ CFS/user/nicetest.c
+@@ -0,0 +1,23 @@
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "user/user.h"
++
++int
++main(void)
++{
++  int pid = getpid();
++
++  printf("Testing setnice for current process (pid=%d)\n", pid);
++
++  printf("nice=0: %d\n", setnice(pid, 0));
++  printf("nice=-20: %d\n", setnice(pid, -20));
++  printf("nice=19: %d\n", setnice(pid, 19));
++
++  printf("nice=20 (invalid): %d\n", setnice(pid, 20));
++  printf("nice=-21 (invalid): %d\n", setnice(pid, -21));
++
++  printf("pid=-1 (invalid): %d\n", setnice(-1, 0));
++  printf("pid=9999 (nonexistent): %d\n", setnice(9999, 0));
++
++  exit(0);
++}
