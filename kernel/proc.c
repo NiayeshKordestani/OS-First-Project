@@ -14,6 +14,13 @@ struct proc *initproc;
 
 int nextpid = 1;
 struct spinlock pid_lock;
+#if SCHEDULER == MLFQ
+struct spinlock mlfq_lcg_lock;
+struct spinlock mlfq_rr_lock;
+static uint64 mlfq_lcg_state = 1;
+static int rr_last_index = -1;
+#endif
+extern uint ticks;
 
 extern void forkret(void);
 static void freeproc(struct proc *p);
@@ -51,6 +58,10 @@ procinit(void)
 
   initlock(&pid_lock, "nextpid");
   initlock(&wait_lock, "wait_lock");
+#if SCHEDULER == MLFQ
+  initlock(&mlfq_lcg_lock, "mlfq_lcg");
+  initlock(&mlfq_rr_lock, "mlfq_rr");
+#endif
   for (p = proc; p < &proc[NPROC]; p++) {
     initlock(&p->lock, "proc");
     p->state = UNUSED;
@@ -124,6 +135,12 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+  p->mlfq_queue = 2;
+  p->queue_entry_tick = 0;
+  p->wait_ticks = 0;
+  p->burst_time = 2;
+  p->confidence = 50;
+  p->rr_ticks = 0;
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -167,6 +184,12 @@ freeproc(struct proc *p)
   p->chan = 0;
   p->killed = 0;
   p->xstate = 0;
+  p->mlfq_queue = 2;
+  p->queue_entry_tick = 0;
+  p->wait_ticks = 0;
+  p->burst_time = 2;
+  p->confidence = 50;
+  p->rr_ticks = 0;
   p->state = UNUSED;
 }
 
@@ -225,6 +248,8 @@ userinit(void)
 
   p->cwd = namei("/");
 
+  p->mlfq_queue = 0;
+  p->queue_entry_tick = ticks;
   p->state = RUNNABLE;
 
   release(&p->lock);
@@ -298,6 +323,10 @@ kfork(void)
   release(&wait_lock);
 
   acquire(&np->lock);
+  np->mlfq_queue = 2;
+  np->queue_entry_tick = ticks;
+  np->wait_ticks = 0;
+  np->rr_ticks = 0;
   np->state = RUNNABLE;
   release(&np->lock);
 
@@ -425,9 +454,136 @@ kwait(uint64 addr)
 //  - swtch to start running that process.
 //  - eventually that process transfers control
 //    via swtch back to the scheduler.
+#if SCHEDULER == MLFQ
+static int mlfq_random100(void);
+#endif
+
 void
 scheduler(void)
 {
+#if SCHEDULER == MLFQ
+  struct proc *p;
+  struct cpu *c = mycpu();
+
+  c->proc = 0;
+  for (;;) {
+    intr_on();
+    intr_off();
+
+    int found = 0;
+
+    // Queue 0: RR, continuing after the last process selected.
+    acquire(&mlfq_rr_lock);
+    int start_index = rr_last_index;
+    release(&mlfq_rr_lock);
+    for (int n = 0; n < NPROC && !found; n++) {
+      int index = (start_index + 1 + n) % NPROC;
+      p = &proc[index];
+      acquire(&p->lock);
+      if (p->state == RUNNABLE && p->mlfq_queue == 0) {
+        p->state = RUNNING;
+        p->wait_ticks = 0;
+        p->rr_ticks = 0;
+        acquire(&mlfq_rr_lock);
+        rr_last_index = index;
+        release(&mlfq_rr_lock);
+        c->proc = p;
+        found = 1;
+        swtch(&c->context, &p->context);
+        mycpu()->intena = 0;
+        c->proc = 0;
+        found = 1;
+      }
+      release(&p->lock);
+    }
+
+    // Queue 1: approximate SJF with confidence.
+    if (!found) {
+      struct proc *candidates[NPROC];
+      int candidate_count = 0;
+      for (p = proc; p < &proc[NPROC]; p++) {
+        acquire(&p->lock);
+        if (p->state == RUNNABLE && p->mlfq_queue == 1)
+          candidates[candidate_count++] = p;
+        release(&p->lock);
+      }
+
+      for (int i = 0; i < candidate_count - 1; i++) {
+        for (int j = i + 1; j < candidate_count; j++) {
+          acquire(&candidates[i]->lock);
+          int bi = candidates[i]->burst_time;
+          release(&candidates[i]->lock);
+          acquire(&candidates[j]->lock);
+          int bj = candidates[j]->burst_time;
+          release(&candidates[j]->lock);
+          if (bj < bi ||
+              (bj == bi && candidates[j]->pid < candidates[i]->pid)) {
+            struct proc *tmp = candidates[i];
+            candidates[i] = candidates[j];
+            candidates[j] = tmp;
+          }
+        }
+      }
+
+      for (int i = 0; i < candidate_count; i++) {
+        p = candidates[i];
+        acquire(&p->lock);
+        if (p->state == RUNNABLE && p->mlfq_queue == 1) {
+          int confidence = p->confidence;
+          int accept = i == candidate_count - 1 ||
+                       mlfq_random100() <= confidence;
+          if (accept) {
+            p->state = RUNNING;
+            p->wait_ticks = 0;
+            p->rr_ticks = 0;
+            c->proc = p;
+            found = 1;
+            swtch(&c->context, &p->context);
+            mycpu()->intena = 0;
+            c->proc = 0;
+          }
+        }
+        release(&p->lock);
+        if (found)
+          break;
+      }
+    }
+
+    // Queue 2: FCFS, selecting the oldest queue-entry timestamp.
+    if (!found) {
+      struct proc *oldest = 0;
+      uint64 oldest_tick = 0;
+      for (p = proc; p < &proc[NPROC]; p++) {
+        acquire(&p->lock);
+        if (p->state == RUNNABLE && p->mlfq_queue == 2 &&
+            (oldest == 0 ||
+             p->queue_entry_tick < oldest_tick ||
+             (p->queue_entry_tick == oldest_tick && p->pid < oldest->pid))) {
+          if (oldest)
+            release(&oldest->lock);
+          oldest = p;
+          oldest_tick = p->queue_entry_tick;
+          continue;
+        }
+        release(&p->lock);
+      }
+      if (oldest) {
+        oldest->state = RUNNING;
+        oldest->wait_ticks = 0;
+        oldest->rr_ticks = 0;
+        c->proc = oldest;
+        found = 1;
+        swtch(&c->context, &oldest->context);
+        mycpu()->intena = 0;
+        c->proc = 0;
+        release(&oldest->lock);
+      }
+    }
+
+    if (!found)
+      asm volatile("wfi");
+  }
+#else
   struct proc *p;
   struct cpu *c = mycpu();
 
@@ -467,6 +623,7 @@ scheduler(void)
       asm volatile("wfi");
     }
   }
+#endif
 }
 
 // Switch to scheduler.  Must hold only p->lock
@@ -498,10 +655,96 @@ sched(void)
 
 // Give up the CPU for one scheduling round.
 void
+mlfq_clock_tick(void)
+{
+  struct proc *p;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state == RUNNABLE) {
+      p->wait_ticks++;
+      if (p->mlfq_queue == 2 && p->wait_ticks >= AGING_THRESHOLD) {
+        p->mlfq_queue = 1;
+        p->wait_ticks = 0;
+        p->queue_entry_tick = ticks;
+        p->rr_ticks = 0;
+      } else if (p->mlfq_queue == 1 &&
+                 p->wait_ticks >= AGING_THRESHOLD) {
+        p->mlfq_queue = 0;
+        p->wait_ticks = 0;
+        p->queue_entry_tick = ticks;
+        p->rr_ticks = 0;
+      }
+    }
+    release(&p->lock);
+  }
+}
+
+#if SCHEDULER == MLFQ
+static int
+mlfq_random100(void)
+{
+  acquire(&mlfq_lcg_lock);
+  mlfq_lcg_state = (48271 * mlfq_lcg_state) % 2147483647;
+  int result = mlfq_lcg_state % 100;
+  release(&mlfq_lcg_lock);
+  return result;
+}
+#endif
+
+void
+mlfq_timer_tick(struct proc *current)
+{
+  int queue;
+  int rr_ticks;
+  int need_yield = 0;
+
+  acquire(&current->lock);
+  queue = current->mlfq_queue;
+  rr_ticks = current->rr_ticks;
+  if (queue == 0 && current->state == RUNNING) {
+    rr_ticks++;
+    current->rr_ticks = rr_ticks;
+    if (rr_ticks >= RR_QUANTUM)
+      need_yield = 1;
+  }
+  release(&current->lock);
+
+  if (queue == 1) {
+    for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+      acquire(&p->lock);
+      if (p->state == RUNNABLE && p->mlfq_queue == 0)
+        need_yield = 1;
+      release(&p->lock);
+      if (need_yield)
+        break;
+    }
+  } else if (queue == 2) {
+    for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+      acquire(&p->lock);
+      if (p->state == RUNNABLE &&
+          (p->mlfq_queue == 0 || p->mlfq_queue == 1))
+        need_yield = 1;
+      release(&p->lock);
+      if (need_yield)
+        break;
+    }
+  }
+
+  if (need_yield)
+    yield();
+}
+
+void
 yield(void)
 {
   struct proc *p = myproc();
+
   acquire(&p->lock);
+  p->wait_ticks = 0;
+  p->rr_ticks = 0;
+  if (p->mlfq_queue == 2)
+    p->queue_entry_tick = ticks;
   p->state = RUNNABLE;
   sched();
   release(&p->lock);
@@ -565,6 +808,9 @@ sleep(void)
 
   acquire(&p->lock);
   if (p->chan != 0) {
+    p->wait_ticks = 0;
+    if (p->mlfq_queue == 2)
+      p->queue_entry_tick = ticks;
     p->state = SLEEPING;
     sched();
   }
@@ -587,6 +833,9 @@ wakeup(void *chan)
       // If this waiting process has gotten so far as to actually
       // go to sleep, also set it back to RUNNING.
       if (p->state == SLEEPING) {
+        p->wait_ticks = 0;
+        if (p->mlfq_queue == 2)
+          p->queue_entry_tick = ticks;
         p->state = RUNNABLE;
       }
     }
@@ -611,6 +860,9 @@ kkill(int pid)
       p->killed = 1;
       if (p->state == SLEEPING) {
         // Wake process from sleep().
+        p->wait_ticks = 0;
+        if (p->mlfq_queue == 2)
+          p->queue_entry_tick = ticks;
         p->state = RUNNABLE;
       }
       release(&p->lock);

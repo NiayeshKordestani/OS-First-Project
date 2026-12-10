@@ -101,4 +101,12 @@ struct proc {
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
+
+  // MLFQ scheduling state. These fields are protected by p->lock.
+  int mlfq_queue;
+  uint64 queue_entry_tick;
+  int wait_ticks;
+  int burst_time;
+  int confidence;
+  int rr_ticks;
 };

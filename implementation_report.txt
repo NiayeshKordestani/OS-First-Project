@@ -1,0 +1,206 @@
+OS/XV6 Project Implementation Report
+
+Stage: 1 (getprocs/ps and MLFQ)
+Status: Implemented and runtime smoke-tested
+
+Created and modified files
+
+Makefile
+- Added SCHEDULER defaulted to RR and passed it to the compiler as -DSCHEDULER=<value>.
+- Added ps, pstest, and mlfqtest to UPROGS.
+
+implementation_report.txt
+- This progress/report file.
+
+kernel/pinfo.h
+- Created the shared process-information structure containing pid, ppid, state,
+  size, name, queue, wait ticks, burst time, and confidence.
+
+kernel/param.h
+- Added RR_QUANTUM=5, AGING_THRESHOLD=800, and the scheduler value names
+  RR, MLFQ, and CFS. CFS implementation was not added.
+
+kernel/proc.h
+- Added MLFQ fields to struct proc: queue, queue-entry timestamp, runnable wait
+  ticks, burst time, confidence, and current RR quantum ticks.
+
+kernel/proc.c
+- Initialized MLFQ fields in allocproc and freeproc.
+- Set init to queue 0 and gave new/forked processes queue 2.
+- Added queue-entry timestamp refreshes on yield, sleep/wakeup, fork, and
+  promotion.
+- Implemented queue-aware scheduling:
+  * queue 0: RR with a synchronized continuation index;
+  * queue 1: exact Burst Time sorting plus confidence and the PDF's random
+    candidate selection;
+  * queue 2: oldest queue-entry timestamp (minimum value).
+- Implemented a Park-Miller LCG with a spinlock: state=(48271*state)%2147483647,
+  state initial 1, and state%100 to obtain 0-99. The coefficients provide a
+  long repeatable period and the spinlock makes state updates safe across CPUs.
+- Implemented aging: RUNNABLE-only wait counting, queue 2 to 1 at 800 ticks,
+  and queue 1 to 0 at another 800 ticks. Promotion resets wait ticks and refreshes
+  the queue-entry timestamp.
+- Implemented queue-aware timer preemption: queue 0 yields after RR_QUANTUM;
+  queue 1 and queue 2 yield on a timer only when a runnable higher-priority
+  queue exists. Timer interrupts alone do not preempt FCFS queue 2.
+- Added setmlfq helper support for test use.
+
+kernel/exec.c
+- Executing "sh" puts the shell in queue 0.
+
+kernel/trap.c
+- Preserved the existing 1000000-time-unit timer period.
+- Called MLFQ timer handling for running processes.
+- Called global MLFQ aging once per CPU-0 clock tick.
+- Kept RR/default timer behavior unchanged in non-MLFQ builds.
+
+kernel/syscall.h
+- Added SYS_getprocs=23 and SYS_setmlfq=24.
+
+kernel/syscall.c
+- Added extern declarations and syscall table entries for getprocs and setmlfq.
+
+kernel/sysproc.c
+- Implemented sys_getprocs:
+  * validates max and rejects negative values or a null buffer with positive max;
+  * excludes UNUSED processes;
+  * holds wait_lock before process locks;
+  * copies PID, PPID, state, size, name, queue, wait ticks, burst time, and
+    confidence into a temporary kernel array;
+  * releases kernel locks before copyout;
+  * returns -1 on copy failure and otherwise returns copied count.
+- Implemented sys_setmlfq(pid, burst, confidence) for test setup. It validates
+  pid>0, burst>0, and confidence 0 through 100.
+
+kernel/defs.h
+- Added declarations for MLFQ clock/timer helpers.
+
+user/user.h
+- Included the shared pinfo structure and declared getprocs/setmlfq.
+
+user/usys.pl
+- Added getprocs and setmlfq user stubs.
+
+user/ps.c
+- Prints PID, PPID, textual state, size, name, queue, wait ticks, burst time,
+  and confidence.
+
+user/pstest.c
+- Creates four sleeping/short-lived children.
+- Tests getprocs with max=3, max=128, and max=-1.
+- Checks that all child PIDs are visible with max=128.
+
+user/mlfqtest.c
+- Creates four mixed children and sets different Burst Time/Confidence values.
+- Runs long enough to pass both 800-tick aging thresholds.
+- Executes ps after 1620 ticks so queue promotion can be observed.
+
+Implementation decisions
+
+Queue ordering and priorities
+- Queue 0 is the highest-priority RR queue.
+- Queue 1 is the middle-priority probabilistic SJF queue.
+- Queue 2 is the lowest-priority FCFS queue.
+- Scheduling always searches highest priority first.
+
+Queue 1 SJF
+- Runnable queue-1 candidates are sorted by ascending Burst Time.
+- Equal burst values use lower PID for deterministic ordering.
+- For each non-last candidate, one synchronized LCG value is generated in 0-99.
+  The candidate is selected only if value <= Confidence.
+- The last candidate is always selected if no earlier candidate accepts.
+
+FCFS
+- Queue 2 uses the smallest queue_entry_tick, so it selects the oldest entry.
+- Timestamps are refreshed whenever a queue-2 process becomes RUNNABLE again,
+  and whenever promotion or a queue change occurs.
+
+Priority preemption
+- Queue 0 uses RR_QUANTUM=5 and yields at that quantum.
+- Queue 1 and queue 2 do not receive independent timer slices.
+- Queue 1 yields for a newly runnable queue 0 process.
+- Queue 2 yields for a newly runnable queue 0 or queue 1 process.
+- A queue 2 process is not preempted by a timer with no higher-priority
+  runnable process, preserving FCFS.
+
+Waiting and aging
+- wait_ticks increments only under state == RUNNABLE.
+- It resets when a process is dispatched and on yield/sleep/wakeup events.
+- Promotion refreshes queue_entry_tick and resets wait_ticks.
+- Sleeping/running/zombie/unused processes do not add waiting ticks.
+
+Build and test commands
+
+1. MLFQ build, one CPU:
+   make clean
+   make SCHEDULER=MLFQ CPUS=1 -j2
+
+2. MLFQ build, two CPUs:
+   make clean
+   make SCHEDULER=MLFQ CPUS=2 -j2
+
+3. RR build, one CPU:
+   make clean
+   make SCHEDULER=RR CPUS=1 -j2
+
+4. Runtime smoke:
+   timeout 25s bash -c '(sleep 3; echo ps; sleep 2; echo pstest; sleep 5)
+     | make qemu SCHEDULER=RR CPUS=1'
+
+   timeout 25s bash -c '(sleep 3; echo ps; sleep 2; echo pstest; sleep 3;
+     echo mlfqtest; sleep 8) | make qemu SCHEDULER=MLFQ CPUS=1'
+
+   timeout 25s bash -c '(sleep 3; echo ps; sleep 2; echo mlfqtest; sleep 8)
+     | make qemu SCHEDULER=MLFQ CPUS=2'
+
+5. Aging test:
+   timeout 190s bash -c '(sleep 3; echo mlfqtest)
+     | make qemu SCHEDULER=MLFQ CPUS=1'
+
+Actual build/test results
+
+MLFQ CPUS=1 build:
+- Passed.
+- The kernel and all three new user programs linked successfully.
+
+MLFQ CPUS=2 build:
+- Passed.
+- No compile or lock/declaration warnings beyond the existing xv6 RWX linker warning.
+
+RR CPUS=1 build:
+- Passed.
+- Conditional MLFQ-only state was excluded cleanly.
+
+RR CPUS=1 runtime:
+- Booted successfully.
+- ps printed init and sh in queue 0 with textual states.
+- ps printed the ps process in queue 2, as required for ordinary processes.
+- pstest returned 3 for max=3, found all 4 child PIDs with max=128, and returned -1
+  for max=-1.
+
+MLFQ CPUS=1 runtime:
+- Booted successfully.
+- ps displayed init and sh in queue 0.
+- pstest found all 4 child PIDs with the larger buffer and rejected max=-1.
+- mlfqtest set differing Burst Time and Confidence values for children.
+
+MLFQ CPUS=2 runtime:
+- Booted two harts successfully.
+- ps and mlfqtest ran without panic or lock failure.
+- No CFS/setnice code was used.
+
+1620-tick aging runtime:
+- The run timed out only because it was bounded by timeout 190s.
+- ps after the run showed:
+  * init in queue 0;
+  * sh in queue 0;
+  * ps in queue 2;
+  * one process in queue 0 after sufficient runnable aging;
+  * other runnable children distributed across queue 1 and queue 0;
+  * queue wait values resetting/remaining consistent with dispatch/promotion.
+- This was an actual runtime observation of both queue-0 and queue-1 entries
+  and queue promotion behavior.
+
+Incomplete requirements
+- None in Stage 1 scope.
+- CFS and setnice are intentionally not implemented.

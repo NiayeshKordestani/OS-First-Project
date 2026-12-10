@@ -6,6 +6,77 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "vm.h"
+#include "pinfo.h"
+
+extern struct proc proc[NPROC];
+extern struct spinlock wait_lock;
+
+uint64
+sys_getprocs(void)
+{
+  uint64 addr;
+  int max;
+  struct pinfo entries[NPROC];
+  struct proc *p;
+  int count = 0;
+
+  argaddr(0, &addr);
+  argint(1, &max);
+  if (max < 0 || (max > 0 && addr == 0))
+    return -1;
+
+  acquire(&wait_lock);
+  for (p = proc; p < &proc[NPROC] && count < max; p++) {
+    acquire(&p->lock);
+    if (p->state != UNUSED) {
+      entries[count].pid = p->pid;
+      entries[count].ppid = p->parent ? p->parent->pid : 0;
+      entries[count].state = p->state;
+      entries[count].sz = p->sz;
+      safestrcpy(entries[count].name, p->name,
+                 sizeof(entries[count].name));
+      entries[count].queue = p->mlfq_queue;
+      entries[count].wait_ticks = p->wait_ticks;
+      entries[count].burst_time = p->burst_time;
+      entries[count].confidence = p->confidence;
+      count++;
+    }
+    release(&p->lock);
+  }
+  release(&wait_lock);
+
+  for (int i = 0; i < count; i++) {
+    if (copyout(myproc()->pagetable, myproc()->sz, addr + i * sizeof(entries[i]),
+                (char *)&entries[i], sizeof(entries[i])) < 0)
+      return -1;
+  }
+  return count;
+}
+
+uint64
+sys_setmlfq(void)
+{
+  int pid, burst, confidence;
+  struct proc *p;
+
+  argint(0, &pid);
+  argint(1, &burst);
+  argint(2, &confidence);
+  if (pid <= 0 || burst <= 0 || confidence < 0 || confidence > 100)
+    return -1;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->pid == pid && p->state != UNUSED) {
+      p->burst_time = burst;
+      p->confidence = confidence;
+      release(&p->lock);
+      return 0;
+    }
+    release(&p->lock);
+  }
+  return -1;
+}
 
 uint64
 sys_exit(void)
