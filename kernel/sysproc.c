@@ -16,39 +16,50 @@ sys_getprocs(void)
 {
   uint64 addr;
   int max;
-  struct pinfo entries[NPROC];
+  struct pinfo entries[8];
   struct proc *p;
   int count = 0;
+  int slot = 0;
 
   argaddr(0, &addr);
   argint(1, &max);
   if (max < 0 || (max > 0 && addr == 0))
     return -1;
 
-  acquire(&wait_lock);
-  for (p = proc; p < &proc[NPROC] && count < max; p++) {
-    acquire(&p->lock);
-    if (p->state != UNUSED) {
-      entries[count].pid = p->pid;
-      entries[count].ppid = p->parent ? p->parent->pid : 0;
-      entries[count].state = p->state;
-      entries[count].sz = p->sz;
-      safestrcpy(entries[count].name, p->name,
-                 sizeof(entries[count].name));
-      entries[count].queue = p->mlfq_queue;
-      entries[count].wait_ticks = p->wait_ticks;
-      entries[count].burst_time = p->burst_time;
-      entries[count].confidence = p->confidence;
-      count++;
+  while (slot < NPROC && count < max) {
+    int batch_count = 0;
+    acquire(&wait_lock);
+    while (slot < NPROC && batch_count < NELEM(entries) &&
+           count + batch_count < max) {
+      p = &proc[slot++];
+      acquire(&p->lock);
+      if (p->state != UNUSED) {
+        entries[batch_count].pid = p->pid;
+        entries[batch_count].ppid = p->parent ? p->parent->pid : 0;
+        entries[batch_count].state = p->state;
+        entries[batch_count].sz = p->sz;
+        safestrcpy(entries[batch_count].name, p->name,
+                   sizeof(entries[batch_count].name));
+        entries[batch_count].queue = p->mlfq_queue;
+        entries[batch_count].wait_ticks = p->wait_ticks;
+        entries[batch_count].burst_time = p->burst_time;
+        entries[batch_count].confidence = p->confidence;
+        batch_count++;
+      }
+      release(&p->lock);
     }
-    release(&p->lock);
-  }
-  release(&wait_lock);
+    release(&wait_lock);
 
-  for (int i = 0; i < count; i++) {
-    if (copyout(myproc()->pagetable, myproc()->sz, addr + i * sizeof(entries[i]),
-                (char *)&entries[i], sizeof(entries[i])) < 0)
-      return -1;
+    if (batch_count > 0) {
+      uint64 offset = (uint64)count * sizeof(entries[0]);
+      uint64 dst = addr + offset;
+      uint64 bytes = (uint64)batch_count * sizeof(entries[0]);
+      if (dst < addr || dst + bytes < dst ||
+          copyout(myproc()->pagetable, myproc()->sz, dst, (char *)entries,
+                  bytes) < 0)
+        return -1;
+      count += batch_count;
+    }
   }
   return count;
 }

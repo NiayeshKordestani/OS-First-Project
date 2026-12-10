@@ -384,6 +384,8 @@ kexit(int status)
   acquire(&p->lock);
 
   p->xstate = status;
+  p->wait_ticks = 0;
+  p->rr_ticks = 0;
   p->state = ZOMBIE;
 
   release(&wait_lock);
@@ -458,6 +460,14 @@ kwait(uint64 addr)
 static int mlfq_random100(void);
 #endif
 
+#if SCHEDULER == MLFQ
+struct mlfq_candidate {
+  struct proc *proc;
+  int pid;
+  int burst_time;
+};
+#endif
+
 void
 scheduler(void)
 {
@@ -499,26 +509,25 @@ scheduler(void)
 
     // Queue 1: approximate SJF with confidence.
     if (!found) {
-      struct proc *candidates[NPROC];
+      struct mlfq_candidate candidates[NPROC];
       int candidate_count = 0;
       for (p = proc; p < &proc[NPROC]; p++) {
         acquire(&p->lock);
-        if (p->state == RUNNABLE && p->mlfq_queue == 1)
-          candidates[candidate_count++] = p;
+        if (p->state == RUNNABLE && p->mlfq_queue == 1) {
+          candidates[candidate_count].proc = p;
+          candidates[candidate_count].pid = p->pid;
+          candidates[candidate_count].burst_time = p->burst_time;
+          candidate_count++;
+        }
         release(&p->lock);
       }
 
       for (int i = 0; i < candidate_count - 1; i++) {
         for (int j = i + 1; j < candidate_count; j++) {
-          acquire(&candidates[i]->lock);
-          int bi = candidates[i]->burst_time;
-          release(&candidates[i]->lock);
-          acquire(&candidates[j]->lock);
-          int bj = candidates[j]->burst_time;
-          release(&candidates[j]->lock);
-          if (bj < bi ||
-              (bj == bi && candidates[j]->pid < candidates[i]->pid)) {
-            struct proc *tmp = candidates[i];
+          if (candidates[j].burst_time < candidates[i].burst_time ||
+              (candidates[j].burst_time == candidates[i].burst_time &&
+               candidates[j].pid < candidates[i].pid)) {
+            struct mlfq_candidate tmp = candidates[i];
             candidates[i] = candidates[j];
             candidates[j] = tmp;
           }
@@ -526,9 +535,10 @@ scheduler(void)
       }
 
       for (int i = 0; i < candidate_count; i++) {
-        p = candidates[i];
+        p = candidates[i].proc;
         acquire(&p->lock);
-        if (p->state == RUNNABLE && p->mlfq_queue == 1) {
+        if (p->pid == candidates[i].pid &&
+            p->state == RUNNABLE && p->mlfq_queue == 1) {
           int confidence = p->confidence;
           int accept = i == candidate_count - 1 ||
                        mlfq_random100() <= confidence;
@@ -547,6 +557,22 @@ scheduler(void)
         if (found)
           break;
       }
+    }
+
+    // A higher-priority process may have become runnable while queue 1 was
+    // scanned. Restart selection instead of dispatching from queue 2.
+    if (!found) {
+      for (p = proc; p < &proc[NPROC]; p++) {
+        acquire(&p->lock);
+        if (p->state == RUNNABLE &&
+            (p->mlfq_queue == 0 || p->mlfq_queue == 1))
+          found = 1;
+        release(&p->lock);
+        if (found)
+          break;
+      }
+      if (found)
+        continue;
     }
 
     // Queue 2: FCFS, selecting the oldest queue-entry timestamp.
