@@ -113,6 +113,28 @@ allocpid()
   return pid;
 }
 
+static uint64
+cfs_min_vruntime(void)
+{
+  uint64 minimum = 0;
+  int found = 0;
+  struct proc *p;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+
+    if ((p->state == RUNNABLE || p->state == RUNNING) &&
+        (!found || p->vruntime < minimum)) {
+      minimum = p->vruntime;
+      found = 1;
+    }
+
+    release(&p->lock);
+  }
+
+  return found ? minimum : 0;
+}
+
 // Look in the process table for an UNUSED proc.
 // If found, initialize state required to run in the kernel,
 // and return with p->lock held.
@@ -141,6 +163,11 @@ found:
   p->burst_time = 2;
   p->confidence = 50;
   p->rr_ticks = 0;
+  p->nice = 0;
+  p->weight = 1024;
+  p->vruntime = 0;
+  p->cfs_slice = CFS_MIN_GRANULARITY;
+  p->cfs_ticks = 0;
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -190,6 +217,11 @@ freeproc(struct proc *p)
   p->burst_time = 2;
   p->confidence = 50;
   p->rr_ticks = 0;
+  p->nice = 0;
+  p->weight = 1024;
+  p->vruntime = 0;
+  p->cfs_slice = CFS_MIN_GRANULARITY;
+  p->cfs_ticks = 0;
   p->state = UNUSED;
 }
 
@@ -287,29 +319,29 @@ kfork(void)
   struct proc *np;
   struct proc *p = myproc();
 
-  // Allocate process.
+#if SCHEDULER == CFS
+  uint64 floor = cfs_min_vruntime();
+#endif
+
   if ((np = allocproc()) == 0) {
     return -1;
   }
 
-  // Copy user memory from parent to child.
   if (uvmcopy(p->pagetable, np->pagetable, p->sz) < 0) {
     freeproc(np);
     release(&np->lock);
     return -1;
   }
+
   np->sz = p->sz;
 
-  // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);
-
-  // Cause fork to return 0 in the child.
   np->trapframe->a0 = 0;
 
-  // increment reference counts on open file descriptors.
   for (i = 0; i < NOFILE; i++)
     if (p->ofile[i])
       np->ofile[i] = filedup(p->ofile[i]);
+
   np->cwd = idup(p->cwd);
 
   safestrcpy(np->name, p->name, sizeof(p->name));
@@ -323,11 +355,19 @@ kfork(void)
   release(&wait_lock);
 
   acquire(&np->lock);
+
   np->mlfq_queue = 2;
   np->queue_entry_tick = ticks;
   np->wait_ticks = 0;
   np->rr_ticks = 0;
+
+#if SCHEDULER == CFS
+  if (np->vruntime < floor)
+    np->vruntime = floor;
+#endif
+
   np->state = RUNNABLE;
+
   release(&np->lock);
 
   return pid;
@@ -386,6 +426,9 @@ kexit(int status)
   p->xstate = status;
   p->wait_ticks = 0;
   p->rr_ticks = 0;
+#if SCHEDULER == CFS
+  p->cfs_ticks = 0;
+#endif
   p->state = ZOMBIE;
 
   release(&wait_lock);
@@ -609,6 +652,102 @@ scheduler(void)
     if (!found)
       asm volatile("wfi");
   }
+
+#elif SCHEDULER == CFS
+
+  struct proc *p;
+  struct cpu *c = mycpu();
+
+  struct cfs_candidate {
+    struct proc *proc;
+    int pid;
+    int weight;
+    uint64 vruntime;
+  };
+
+  struct cfs_candidate candidates[NPROC];
+
+  c->proc = 0;
+
+  for (;;) {
+    intr_on();
+    intr_off();
+
+    int candidate_count = 0;
+    uint64 total_weight = 0;
+
+    // Take a snapshot of runnable processes.
+    for (p = proc; p < &proc[NPROC]; p++) {
+      acquire(&p->lock);
+
+      if (p->state == RUNNABLE) {
+        candidates[candidate_count].proc = p;
+        candidates[candidate_count].pid = p->pid;
+        candidates[candidate_count].weight = p->weight;
+        candidates[candidate_count].vruntime = p->vruntime;
+
+        total_weight += p->weight;
+        candidate_count++;
+      }
+
+      release(&p->lock);
+    }
+
+    // Find the process with the smallest vruntime.
+    int chosen_index = -1;
+
+    for (int i = 0; i < candidate_count; i++) {
+      if (chosen_index == -1 ||
+          candidates[i].vruntime <
+            candidates[chosen_index].vruntime ||
+          (candidates[i].vruntime ==
+            candidates[chosen_index].vruntime &&
+           candidates[i].pid <
+            candidates[chosen_index].pid)) {
+        chosen_index = i;
+      }
+    }
+
+    if (chosen_index == -1) {
+      asm volatile("wfi");
+      continue;
+    }
+
+    // Reacquire and validate the selected process.
+    p = candidates[chosen_index].proc;
+
+    acquire(&p->lock);
+
+    if (p->state != RUNNABLE ||
+        p->pid != candidates[chosen_index].pid) {
+      release(&p->lock);
+      continue;
+    }
+
+    // Calculate the time slice.
+    int slice = CFS_MIN_GRANULARITY;
+
+    if (total_weight > 0) {
+      slice = CFS_PERIOD * p->weight / total_weight;
+
+      if (slice < CFS_MIN_GRANULARITY)
+        slice = CFS_MIN_GRANULARITY;
+    }
+
+    p->cfs_slice = slice;
+    p->cfs_ticks = 0;
+    p->state = RUNNING;
+
+    c->proc = p;
+
+    swtch(&c->context, &p->context);
+
+    mycpu()->intena = 0;
+    c->proc = 0;
+
+    release(&p->lock);
+  }
+
 #else
   struct proc *p;
   struct cpu *c = mycpu();
@@ -762,6 +901,24 @@ mlfq_timer_tick(struct proc *current)
 }
 
 void
+cfs_timer_tick(struct proc *current)
+{
+  int need_yield = 0;
+
+  acquire(&current->lock);
+  if (current->state == RUNNING) {
+    current->vruntime += (uint64)(1024 * 1000 / current->weight);
+    current->cfs_ticks++;
+    if (current->cfs_ticks >= current->cfs_slice)
+      need_yield = 1;
+  }
+  release(&current->lock);
+
+  if (need_yield)
+    yield();
+}
+
+void
 yield(void)
 {
   struct proc *p = myproc();
@@ -769,6 +926,9 @@ yield(void)
   acquire(&p->lock);
   p->wait_ticks = 0;
   p->rr_ticks = 0;
+#if SCHEDULER == CFS
+  p->cfs_ticks = 0;
+#endif
   if (p->mlfq_queue == 2)
     p->queue_entry_tick = ticks;
   p->state = RUNNABLE;
@@ -849,22 +1009,33 @@ wakeup(void *chan)
 {
   struct proc *p;
 
+#if SCHEDULER == CFS
+  uint64 floor = cfs_min_vruntime();
+#endif
+
   for (p = proc; p < &proc[NPROC]; p++) {
     acquire(&p->lock);
+
     if (p->chan == chan) {
-      // If the process is waiting for wakeups on this channel,
-      // signal that the wakeup happened by clearing p->chan.
       p->chan = 0;
 
-      // If this waiting process has gotten so far as to actually
-      // go to sleep, also set it back to RUNNING.
       if (p->state == SLEEPING) {
         p->wait_ticks = 0;
+
         if (p->mlfq_queue == 2)
           p->queue_entry_tick = ticks;
+
+#if SCHEDULER == CFS
+        if (p->vruntime < floor)
+          p->vruntime = floor;
+
+        p->cfs_ticks = 0;
+#endif
+
         p->state = RUNNABLE;
       }
     }
+
     release(&p->lock);
   }
 }
@@ -880,22 +1051,39 @@ kkill(int pid)
   if (pid == 0)
     return -1;
 
+#if SCHEDULER == CFS
+  uint64 floor = cfs_min_vruntime();
+#endif
+
   for (p = proc; p < &proc[NPROC]; p++) {
     acquire(&p->lock);
+
     if (p->pid == pid) {
       p->killed = 1;
+
       if (p->state == SLEEPING) {
-        // Wake process from sleep().
         p->wait_ticks = 0;
+
         if (p->mlfq_queue == 2)
           p->queue_entry_tick = ticks;
+
+#if SCHEDULER == CFS
+        if (p->vruntime < floor)
+          p->vruntime = floor;
+
+        p->cfs_ticks = 0;
+#endif
+
         p->state = RUNNABLE;
       }
+
       release(&p->lock);
       return 0;
     }
+
     release(&p->lock);
   }
+
   return -1;
 }
 
@@ -976,6 +1164,10 @@ procdump(void)
     else
       state = "???";
     printk("%d %s %s", p->pid, state, p->name);
+#if SCHEDULER == CFS
+    printk(" nice=%d weight=%d vruntime=%lu", p->nice, p->weight,
+           (unsigned long)p->vruntime);
+#endif
     printk("\n");
   }
 }

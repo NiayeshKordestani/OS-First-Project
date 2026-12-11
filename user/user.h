@@ -30,6 +30,7 @@ int sync(void);
 struct pinfo;
 int getprocs(struct pinfo *, int);
 int setmlfq(int, int, int);
+int setnice(int, int);
 
 // ulib.c
 int stat(const char *, struct stat *);

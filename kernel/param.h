@@ -18,3 +18,6 @@
 #define RR 1
 #define MLFQ 2
 #define CFS 3
+
+#define CFS_PERIOD 12
+#define CFS_MIN_GRANULARITY 2

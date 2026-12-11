@@ -109,4 +109,11 @@ struct proc {
   int burst_time;
   int confidence;
   int rr_ticks;
+
+  // CFS scheduling state. These fields are protected by p->lock.
+  int nice;
+  int weight;
+  uint64 vruntime;
+  int cfs_slice;
+  int cfs_ticks;
 };

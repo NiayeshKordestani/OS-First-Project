@@ -11,6 +11,24 @@
 extern struct proc proc[NPROC];
 extern struct spinlock wait_lock;
 
+static int
+nice_weight(int nice)
+{
+  int weight = 1024;
+  int i;
+
+  if (nice < 0) {
+    for (i = 0; i < -nice; i++)
+      weight = weight * 125 / 100;
+  } else {
+    for (i = 0; i < nice; i++)
+      weight = weight * 100 / 125;
+  }
+  if (weight < 1)
+    weight = 1;
+  return weight;
+}
+
 uint64
 sys_getprocs(void)
 {
@@ -81,6 +99,31 @@ sys_setmlfq(void)
     if (p->pid == pid && p->state != UNUSED) {
       p->burst_time = burst;
       p->confidence = confidence;
+      release(&p->lock);
+      return 0;
+    }
+    release(&p->lock);
+  }
+  return -1;
+}
+
+uint64
+sys_setnice(void)
+{
+  int pid;
+  int nice;
+  struct proc *p;
+
+  argint(0, &pid);
+  argint(1, &nice);
+  if (pid <= 0 || nice < -20 || nice > 19)
+    return -1;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->pid == pid && p->state != UNUSED) {
+      p->nice = nice;
+      p->weight = nice_weight(nice);
       release(&p->lock);
       return 0;
     }
